@@ -7,15 +7,16 @@ compound's retention times on the standard's time axis.
 
 Folder layout, created beside the `ladder_dir` from config.json:
 
-    <parent>/standard_ladder/standard.json     the active standard
-    <parent>/standard_ladder/archive/...       every standard saved before it
-    <parent>/compound/<compound>/...           normalized compound results
+    <parent>/standard_ladder/<ladder>_<saved>.json   one file per saved standard
+    <parent>/compound/<compound>/...                 normalized compound results
+
+Every save is kept, and the main app chooses which standard to fit onto. The
+single standard.json (plus archive/) of earlier versions is still read.
 """
 
 from __future__ import annotations
 
 import json
-import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -41,18 +42,27 @@ def folders(ladder_dir, create=False):
         "standard_dir": parent / STANDARD_DIRNAME,
         "compound_dir": parent / COMPOUND_DIRNAME,
     }
+    # the single-file layout of earlier versions, still read so nothing is lost
     paths["standard_file"] = paths["standard_dir"] / STANDARD_FILE
     paths["archive_dir"] = paths["standard_dir"] / "archive"
     if create:
-        for key in ("standard_dir", "compound_dir", "archive_dir"):
+        for key in ("standard_dir", "compound_dir"):
             paths[key].mkdir(parents=True, exist_ok=True)
     return paths
+
+
+def _safe(text):
+    return "".join(c if (c.isalnum() or c in "-_.") else "_" for c in str(text)) or "standard"
 
 
 def save_standard(ladder_dir, *, name, peaks, masses, params, selected_indexes=None,
                   source_file=None, n_ladder_peaks=None, note=None,
                   manual_indexes=None, absent_indexes=None):
-    """Write the active standard, archiving whatever was there before.
+    """Write a standard to its own file in standard_ladder/.
+
+    Every save is kept: the file is named after the ladder and the time it was
+    saved, so saving another standard, or the same ladder again with other
+    ticks, never overwrites an earlier one. The main app chooses among them.
 
     `peaks` maps ladder index -> retention time. Only the indexes in
     `selected_indexes` are recorded as usable for fitting, so an index the
@@ -69,10 +79,11 @@ def save_standard(ladder_dir, *, name, peaks, masses, params, selected_indexes=N
             "At least two ladder indexes must be ticked for the standard to be usable."
         )
 
+    now = datetime.now().astimezone()
     record = {
         "format_version": FORMAT_VERSION,
         "name": name,
-        "saved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "saved_at": now.isoformat(timespec="seconds"),
         "source_file": str(source_file) if source_file else None,
         "ladder_masses": [float(m) for m in masses],
         "params": params.to_dict() if hasattr(params, "to_dict") else dict(params or {}),
@@ -85,28 +96,77 @@ def save_standard(ladder_dir, *, name, peaks, masses, params, selected_indexes=N
         "absent_indexes": sorted(int(i) for i in (absent_indexes or [])),
     }
 
-    if paths["standard_file"].exists():
-        try:
-            previous = json.loads(paths["standard_file"].read_text())
-            stamp = str(previous.get("saved_at", "")).replace(":", "").replace("-", "")[:15]
-            archived = paths["archive_dir"] / f"{previous.get('name', 'standard')}_{stamp}.json"
-            shutil.copy2(paths["standard_file"], archived)
-        except (OSError, json.JSONDecodeError):
-            pass  # an unreadable previous standard is not a reason to refuse a new one
-
-    paths["standard_file"].write_text(json.dumps(record, indent=2))
-    return {"record": record, "path": str(paths["standard_file"]),
+    stem = f"{_safe(name)}_{now.strftime('%Y%m%d-%H%M%S')}"
+    path = paths["standard_dir"] / f"{stem}.json"
+    k = 2
+    while path.exists():                     # two saves within the same second
+        path = paths["standard_dir"] / f"{stem}_{k}.json"
+        k += 1
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(record, indent=2))
+    tmp.replace(path)
+    return {"record": record, "path": str(path), "file": path.name,
             "standard_dir": str(paths["standard_dir"]),
-            "compound_dir": str(paths["compound_dir"])}
+            "compound_dir": str(paths["compound_dir"]),
+            "n_standards": len(list_standards(ladder_dir))}
 
 
-def load_standard(ladder_dir):
-    """The active standard, or None when none has been saved yet."""
+def list_standards(ladder_dir):
+    """Every standard saved in standard_ladder/, newest first.
+
+    Each entry's `file` is its path inside the folder, which is what
+    load_standard takes. The older standard.json and archive/ files are listed
+    too; a standard found in both places is listed once.
+    """
+    if not ladder_dir:
+        return []
+    paths = folders(ladder_dir)
+    root = paths["standard_dir"]
+    if not root.is_dir():
+        return []
+    legacy = [paths["standard_file"]] + sorted(paths["archive_dir"].glob("*.json"))
+    current = [f for f in sorted(root.glob("*.json")) if f != paths["standard_file"]]
+    out, seen = [], set()
+    for f in current + legacy:
+        try:
+            rec = json.loads(f.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(rec, dict) or "peaks" not in rec:
+            continue
+        key = (rec.get("name"), rec.get("saved_at"))
+        if f in legacy and key in seen:
+            continue                 # the old layout kept a copy in two places
+        seen.add(key)
+        peaks = rec.get("peaks") or {}
+        out.append({
+            "file": f.relative_to(root).as_posix(),
+            "name": rec.get("name"),
+            "saved_at": rec.get("saved_at"),
+            "n_peaks": len(peaks),
+            "n_usable": len(rec.get("usable_indexes") or peaks),
+            "note": rec.get("note"),
+        })
+    out.sort(key=lambda e: (str(e.get("saved_at") or ""), e["file"]), reverse=True)
+    return out
+
+
+def load_standard(ladder_dir, file=None):
+    """A saved standard: the one in `file` (as list_standards gives it), or the
+    newest when `file` is None. None when none has been saved yet."""
     if not ladder_dir:
         return None
-    path = folders(ladder_dir)["standard_file"]
+    root = folders(ladder_dir)["standard_dir"]
+    if file is None:
+        listing = list_standards(ladder_dir)
+        if not listing:
+            return None
+        file = listing[0]["file"]
+    path = (root / str(file)).resolve()
+    if path.suffix != ".json" or root.resolve() not in path.parents:
+        raise StandardError_(f"'{file}' is not a standard in {root}.")
     if not path.is_file():
-        return None
+        raise StandardError_(f"The standard {file} is no longer in {root}.")
     try:
         record = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as exc:
@@ -114,8 +174,8 @@ def load_standard(ladder_dir):
     record["peaks"] = {int(k): float(v) for k, v in record.get("peaks", {}).items()}
     record.setdefault("usable_indexes", sorted(record["peaks"]))
     record["path"] = str(path)
+    record["file"] = path.relative_to(root.resolve()).as_posix()
     return record
-
 
 
 def index_scale(standard):
@@ -129,21 +189,6 @@ def index_scale(standard):
     if len(points) < 2:
         return None
     return ([rt for _, rt in points], [float(i) for i, _ in points])
-
-
-def list_archive(ladder_dir):
-    paths = folders(ladder_dir)
-    if not paths["archive_dir"].is_dir():
-        return []
-    out = []
-    for f in sorted(paths["archive_dir"].glob("*.json"), reverse=True):
-        try:
-            rec = json.loads(f.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        out.append({"name": rec.get("name"), "saved_at": rec.get("saved_at"),
-                    "file": f.name})
-    return out
 
 
 # --------------------------------------------------------------- the transform

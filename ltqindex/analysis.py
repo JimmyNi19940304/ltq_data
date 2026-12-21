@@ -23,6 +23,8 @@ class Params:
     min_separation: int = 3         # minimum scans between two peaks
     window_rel_height: float = 0.9  # ladder peak edges: 0.9 = almost the whole peak
     window_fwhm: float = 2.0        # compound spectrum window, in FWHMs centred on the top
+    precursor_tolerance: float = 1.0  # MS2/MSn scans count for a compound when their
+                                      # first precursor is this close to its nominal mass
     spectrum_mz_tolerance: float = 0.3   # merge peaks this close when averaging scans
     spectrum_label_count: int = 12
     spectrum_label_min_rel: float = 0.02
@@ -49,6 +51,7 @@ class Params:
         p.min_separation = max(1, p.min_separation)
         p.window_rel_height = min(0.95, max(0.05, p.window_rel_height))
         p.window_fwhm = min(10.0, max(0.1, p.window_fwhm))
+        p.precursor_tolerance = min(5.0, max(0.05, p.precursor_tolerance))
         return p
 
     to_dict = asdict
@@ -247,6 +250,17 @@ def candidate_peaks(rt, y, params: Params, n=6):
     for k in np.sort(idx[order]):
         top = _measure_peak(rt, y, ys, int(k), params)
         out.append((round(top.rt, 4), float(top.height)))
+    return out
+
+
+def ms2_precursors(level):
+    """The first precursor m/z of every scan of an MSn level, NaN where the
+    filter string names none."""
+    out = np.full(len(level), np.nan)
+    for i, f in enumerate(level.filters):
+        chain = parse_filter(f)
+        if chain:
+            out[i] = chain[0][0]
     return out
 
 
@@ -484,24 +498,42 @@ class Compound:
             raise ValueError(
                 f"{run.source_name} contains no MS2 scans, so no MS2 chromatogram can be built."
             )
-        n = ms2.scans_until(params.rt_max)
-        if n < 3:
+        if nominal_mass is None:
+            raise ValueError(f"Enter the nominal mass for {name}.")
+        # A run interleaves MS2 scans of several precursors. Only those of this
+        # compound's nominal mass make its chromatogram; summing every MS2 scan
+        # would add the other precursors' ion current to it.
+        precursors = ms2_precursors(ms2)
+        match = np.abs(precursors - float(nominal_mass)) <= params.precursor_tolerance
+        others = sorted({round(float(p), 1) for p in precursors[~match]
+                         if np.isfinite(p)})
+        if not match.any():
             raise ValueError(
-                f"{run.source_name} has {n} MS2 scan(s) at or before "
-                f"{params.rt_max:g} min. Raise the retention-time limit."
+                f"{run.source_name} has no MS2 scans of precursor m/z {nominal_mass:g} "
+                f"(within {params.precursor_tolerance:g}). Its MS2 precursors are "
+                + (", ".join(f"{p:g}" for p in others) or "not recorded")
+                + ". Check the nominal mass.")
+        n = ms2.scans_until(params.rt_max)
+        scans = np.flatnonzero(match[:n])
+        if scans.size < 3:
+            raise ValueError(
+                f"{run.source_name} has {scans.size} MS2 scan(s) of m/z {nominal_mass:g} at "
+                f"or before {params.rt_max:g} min. Raise the retention-time limit."
             )
-        self.rt = ms2.rt[:n]
-        self.tic = ms2.tic[:n]
+        self.ms2_scans = scans            # which MS2 scans of the run are this compound's
+        self.other_precursors = others    # MS2 precursors in the file that were left out
+        self.rt = ms2.rt[scans]
+        self.tic = ms2.tic[scans]
         self.smoothed = smooth(self.tic, params.smooth_window)
         self.ladder = ladder
         self.auto_peaks = pick_peaks(self.rt, self.tic, params, n_peaks=2)
         for slot, pk in enumerate(self.auto_peaks, start=1):
             pk.slot = slot
 
-        chain = parse_filter(ms2.filters[0]) if ms2.filters else []
+        self.ms2_filter = ms2.filters[scans[0]] if ms2.filters else ""
+        chain = parse_filter(self.ms2_filter)
         self.precursor_mz = chain[0][0] if chain else None
         self.activation = f"{chain[0][1].upper()} {chain[0][2]:g}" if chain else ""
-        self.ms2_filter = ms2.filters[0] if ms2.filters else ""
 
         # set by set_transform when a standard ladder is available
         self.transform = None
@@ -644,13 +676,25 @@ class Compound:
     @property
     def axis_rt(self):
         """Retention times to plot against: standard axis when one is available."""
-        return self.rt_standard if self.on_standard_axis else self.rt
+        return self.rt_on(own=False)
 
     def axis_peak(self, pk):
         """(apex, window start, window end) on whichever axis is in use."""
-        if self.on_standard_axis:
+        return self.peak_on(pk, own=False)
+
+    # `own` draws the run on its own time axis with its own ladder's indexes,
+    # not normalized to the standard, which is what the debugging figure shows
+    def rt_on(self, own):
+        return self.rt if own or not self.on_standard_axis else self.rt_standard
+
+    def peak_on(self, pk, own):
+        if self.on_standard_axis and not own:
             return pk.rt_standard, pk.rt_standard_start, pk.rt_standard_end
         return pk.rt, pk.rt_start, pk.rt_end
+
+    def own_index(self, pk):
+        """(index, extrapolated) of a peak on this run's own ladder."""
+        return self.ladder.to_index(pk.rt)
 
     def warnings(self):
         out = []
@@ -674,12 +718,6 @@ class Compound:
                 f"{self.name}: only {len(self.peaks)} peak(s) found in the MS2 chromatogram. "
                 "Lower the minimum peak height or check the file."
             )
-        if self.precursor_mz is not None and self.nominal_mass:
-            if abs(self.precursor_mz - float(self.nominal_mass)) > 1.5:
-                out.append(
-                    f"{self.name}: the nominal mass you entered ({self.nominal_mass:g}) does not "
-                    f"match the MS2 precursor in the file ({self.precursor_mz:g})."
-                )
         for pk in self.peaks:
             if pk.index_extrapolated and self.on_standard_axis and self.index_scale:
                 out.append(
@@ -693,9 +731,14 @@ class Compound:
                 )
         return out
 
-    def peak_label(self, pk: Peak):
+    def peak_label(self, pk: Peak, own=False):
         """What goes above a peak: standard-axis time, or the ladder index when
-        no standard has been saved yet."""
+        no standard has been saved yet. With `own`, this run's own time and its
+        own ladder's index."""
+        if own:
+            idx, extra = self.own_index(pk)
+            return (f"{pk.rt:.2f} min\nindex "
+                    + ("n/a" if idx is None else f"{idx:.2f}" + ("*" if extra else "")))
         if self.on_standard_axis:
             flag = "*" if getattr(pk, "rt_extrapolated", False) else ""
             label = f"{pk.rt_standard:.2f} min{flag}"
@@ -722,9 +765,16 @@ class Compound:
         return 0
 
     def _channels(self):
+        """Every MS1 channel, and the MSn channels that start from this
+        compound's precursor; MSn of the other precursors in the run is left out."""
+        tol = self.params.precursor_tolerance
         for level in self.run.available_levels:
             lv = self.run.level(level)
             for key, scan_idx in lv.channels().items():
+                if level > 1:
+                    chain = parse_filter(key)
+                    if not chain or abs(chain[0][0] - float(self.nominal_mass)) > tol:
+                        continue
                 yield level, lv, key, scan_idx
 
     def _spectrum(self, level, lv, key, scan_idx, windows, indices, scope):

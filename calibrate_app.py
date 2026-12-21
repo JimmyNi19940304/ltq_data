@@ -18,7 +18,7 @@ from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 
 from ltqindex.analysis import analyse_ladder
 from ltqindex.calibration import ConfigError, calibrate, find_ladders, load_config, summarise
-from ltqindex.standards import (StandardError_, folders, list_archive, load_standard,
+from ltqindex.standards import (StandardError_, folders, list_standards, load_standard,
                                 save_standard)
 from ltqindex.ladderedit import (ladder_entry, load_overrides, overrides_path,
                                  parse_picks, parse_rt_max, saved_picks, store_override,
@@ -95,7 +95,7 @@ def config():
                             "usable_indexes": saved["usable_indexes"]}
                            if saved else None),
         "standard_error": STATE.get("standard_error"),
-        "archive": list_archive(cfg["ladder_dir"]),
+        "standards": list_standards(cfg["ladder_dir"]),
         "config_path": str(cfg["config_path"]),
         "files": [f.name for f in files],
         "masses": cfg["ladder_masses"],
@@ -393,6 +393,7 @@ def save_active_standard():
     return jsonify({
         "saved": True,
         "path": info["path"],
+        "n_standards": info["n_standards"],
         "standard_dir": info["standard_dir"],
         "compound_dir": info["compound_dir"],
         "name": record["name"],

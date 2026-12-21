@@ -16,7 +16,7 @@ from werkzeug.utils import secure_filename
 
 from ltqindex.analysis import DEFAULT_LADDER_MASSES, Params, analyse_ladder
 from ltqindex.calibration import MODELS, ConfigError, load_config
-from ltqindex.standards import StandardError_, folders, load_standard
+from ltqindex.standards import StandardError_, folders, list_standards, load_standard
 from ltqindex.compoundedit import trace_payload
 from ltqindex.ladderedit import traces_payload
 from ltqindex.msdata import load_run
@@ -38,24 +38,28 @@ def ladder_dir_from_config():
         return None
 
 
-def standard_status():
-    """What the page shows about the saved standard ladder."""
+def standard_status(file=None):
+    """What the page shows about a saved standard ladder: the one in `file`,
+    or the newest. `standards` lists every one in the folder to choose from."""
     ladder_dir = ladder_dir_from_config()
     if ladder_dir is None:
-        return {"available": False,
+        return {"available": False, "standards": [],
                 "detail": "No config.json, so there is no standard ladder folder to read."}
     paths = folders(ladder_dir)
+    standards = list_standards(ladder_dir)
     try:
-        record = load_standard(ladder_dir)
+        record = load_standard(ladder_dir, file or None)
     except StandardError_ as exc:
-        return {"available": False, "detail": str(exc),
+        return {"available": False, "detail": str(exc), "standards": standards,
                 "standard_dir": str(paths["standard_dir"])}
     if record is None:
-        return {"available": False,
+        return {"available": False, "standards": standards,
                 "detail": "No standard ladder saved yet. Save one in the calibration app.",
                 "standard_dir": str(paths["standard_dir"])}
     return {
         "available": True,
+        "file": record["file"],
+        "standards": standards,
         "name": record["name"],
         "saved_at": record.get("saved_at"),
         "n_peaks": len(record["peaks"]),
@@ -65,7 +69,7 @@ def standard_status():
         "absent_indexes": record.get("absent_indexes", []),
         "ladder_masses": record.get("ladder_masses"),
         "source_file": record.get("source_file"),
-        "standard_file": str(paths["standard_file"]),
+        "standard_file": record["path"],
         "standard_dir": str(paths["standard_dir"]),
         "compound_dir": str(paths["compound_dir"]),
     }
@@ -74,7 +78,7 @@ def standard_status():
 STANDARD_FIGURES = WORK_ROOT / "standard-figure"
 
 
-def standard_figure_path():
+def standard_figure_path(file=None):
     """Draw the saved standard ladder from its own .raw file, peaks as saved.
 
     The peaks are put back exactly where the calibration app saved them, so the
@@ -86,7 +90,7 @@ def standard_figure_path():
     if ladder_dir is None:
         raise LookupError("No config.json, so there is no standard ladder folder to read.")
     try:
-        record = load_standard(ladder_dir)
+        record = load_standard(ladder_dir, file or None)
     except StandardError_ as exc:
         raise LookupError(str(exc)) from None
     if record is None:
@@ -113,8 +117,6 @@ def standard_figure_path():
             pk.manual = int(pk.index) in by_hand
             pk.exact = False
     ladder.excluded = set(peaks) - {int(i) for i in record.get("usable_indexes", peaks)}
-    for old in STANDARD_FIGURES.glob("*.png"):
-        old.unlink()
     plot_ladder(ladder, f"{record['name']} (standard)", stem, formats=("png",))
     return png
 
@@ -156,10 +158,16 @@ def index():
     return send_from_directory(app.template_folder or "templates", "index.html")
 
 
+@app.get("/api/standard")
+def standard_info():
+    """One saved standard (?file=, as /api/health lists them), for the picker."""
+    return jsonify(standard_status(request.args.get("file")))
+
+
 @app.get("/api/standard/figure")
 def standard_figure():
     try:
-        png = standard_figure_path()
+        png = standard_figure_path(request.args.get("file"))
     except LookupError as exc:
         return jsonify({"error": str(exc)}), 404
     return send_file(png, mimetype="image/png", max_age=0)
@@ -229,6 +237,8 @@ def create_session():
 
     session.params = Params.from_dict(request.form.to_dict())
     session.ladder_dir = ladder_dir_from_config()
+    # which saved standard to fit onto; empty means the newest
+    session.standard_file = request.form.get("standard_file", "").strip() or None
     SESSIONS[session.id] = session
 
     job = start_job(session.run_ladder)

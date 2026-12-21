@@ -630,7 +630,7 @@ function showSavedStandard(saved) {
   const when = String(saved.saved_at || "").replace("T", " ").slice(0, 16);
   const all = saved.usable_indexes && saved.n_peaks &&
     saved.usable_indexes.length === saved.n_peaks;
-  note.textContent = `current: ${saved.name}` +
+  note.textContent = `newest: ${saved.name}` +
     (when ? `, saved ${when}` : "") +
     (all ? "" : ` (${(saved.usable_indexes || []).length} indexes)`);
   note.classList.remove("hidden");
@@ -650,8 +650,8 @@ $("save-standard").onclick = () => {
     showAlert("", []);
     showSavedStandard(d);
     $("save-standard-line").innerHTML =
-      `Saved to <span class="mono">${esc(d.path)}</span>. Compounds normalized in the
-       main app will be placed on <b>${esc(d.name)}</b>'s time axis.`;
+      `Saved to <span class="mono">${esc(d.path)}</span>. Earlier standards are kept
+       (${d.n_standards} in the folder); choose which one to use in the main app.`;
   }).catch(e => { button.disabled = false; showAlert("Could not save the standard", [e.message]); });
 };
 

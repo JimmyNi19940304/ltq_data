@@ -105,6 +105,7 @@ class Session:
         self.fit_figure = None
         self.transform_model = "cubic"
         self.standard = None          # the saved standard ladder record
+        self.standard_file = None     # which one in standard_ladder/; None = newest
         self.transform = None         # this run's ladder onto that standard
         self.transform_error = None
         self.compound_specs = []   # [{path, name, nominal_mass}]
@@ -128,7 +129,7 @@ class Session:
             )
             return
         try:
-            self.standard = load_standard(self.ladder_dir)
+            self.standard = load_standard(self.ladder_dir, self.standard_file)
         except StandardError_ as exc:
             self.transform_error = str(exc)
             return
@@ -395,6 +396,7 @@ class Session:
                 compound = Compound(run, spec["name"], spec["nominal_mass"], self.params,
                                     self.ladder, manual=edits.get("peaks"))
             compound.file = spec.get("file") or ""
+            compound.ladder_name = self.ladder_name
             compound.set_transform(self.transform,
                                    index_scale(self.standard) if self.transform else None)
             self.compounds.append(compound)
@@ -404,22 +406,33 @@ class Session:
         for f in self.figures.glob("chrom_*"):
             f.unlink()
         for n, c in enumerate(self.compounds):
-            self.chromatogram_figures.append(self._plot_compound(n))
+            self.chromatogram_figures.extend(self._plot_compound(n))
         self.confirmed = False
         job.update("Chromatograms ready for review", 1.0, "review")
         job.done = True
 
     def _plot_compound(self, n):
+        """Compound n's figures: on the standard's axis, and, when that is in
+        use, also on the run's own axis and own ladder, for debugging."""
         c = self.compounds[n]
-        cstem = self.figures / f"chrom_compound_{safe_name(c.name)}"
-        plot_compound(c, cstem, formats=("png",))
-        return {
-            "key": cstem.name,
-            "title": f"Chromatogram of {c.name}",
-            "kind": "compound",
-            "compound": n,
-            "file": cstem.name + ".png",
-        }
+        figures = []
+        variants = [("standard" if c.on_standard_axis else "own", False)]
+        if c.on_standard_axis:
+            variants.append(("own", True))
+        for variant, own in variants:
+            cstem = self.figures / (f"chrom_compound_{safe_name(c.name)}"
+                                    + ("_own" if own else ""))
+            plot_compound(c, cstem, formats=("png",), own_axis=own)
+            figures.append({
+                "key": cstem.name,
+                "title": f"Chromatogram of {c.name}"
+                         + (" (own ladder, not normalized)" if own else ""),
+                "kind": "compound",
+                "variant": variant,
+                "compound": n,
+                "file": cstem.name + ".png",
+            })
+        return figures
 
     def compound(self, n):
         if not 0 <= n < len(self.compounds):
@@ -438,8 +451,9 @@ class Session:
                 c.set_edits(*parse_edits(*self._saved_edits(c)))
                 raise ValueError("Peak " + ", ".join(map(str, dropped))
                                  + " was placed past the retention time limit.")
+            redrawn = iter(self._plot_compound(n))
             self.chromatogram_figures = [
-                self._plot_compound(n) if f.get("compound") == n else f
+                next(redrawn) if f.get("compound") == n else f
                 for f in self.chromatogram_figures
             ]
             if self.overrides_folder and c.file:
@@ -522,6 +536,8 @@ class Session:
                     "index_from": ("standard" if c.on_standard_axis and c.index_scale
                                    else "ladder"),
                     "absent": c.absent,
+                    "n_ms2_scans": int(c.ms2_scans.size),
+                    "other_precursors": c.other_precursors,
                     "window_fwhm": c.params.window_fwhm,
                     "peaks": [
                         {
@@ -536,6 +552,8 @@ class Session:
                             "rt_standard": (round(pk.rt_standard, 4)
                                             if pk.rt_standard is not None else None),
                             "index": round(pk.index, 4) if pk.index is not None else None,
+                            "own_index": (round(c.own_index(pk)[0], 4)
+                                          if c.own_index(pk)[0] is not None else None),
                             "extrapolated": (pk.rt_extrapolated if c.on_standard_axis
                                              else pk.index_extrapolated),
                             "height": pk.height,
@@ -586,6 +604,10 @@ class Session:
         for c in self.compounds:
             plot_compound(c, out / "chromatograms" / f"chromatogram_{safe_name(c.name)}",
                           formats=EXPORT_FORMATS)
+            if c.on_standard_axis:
+                plot_compound(c, out / "chromatograms"
+                              / f"chromatogram_{safe_name(c.name)}_own_ladder",
+                              formats=EXPORT_FORMATS, own_axis=True)
 
         # ------------------------------------------------------------ spectra
         job.update("Rendering mass spectra", 0.20)
@@ -775,18 +797,23 @@ def _publish_compound_results(self, out: Path, summary, job: Job):
             "axis": "standard",
             "standard": self.standard["name"],
             "standard_saved_at": self.standard.get("saved_at"),
+            "standard_file": self.standard.get("file"),
             "local_ladder": self.ladder_name,
             "transform": self.transform.to_dict(),
             "params": self.params.to_dict(),
             "nominal_mass": c.nominal_mass,
             "ms2_precursor": c.precursor_mz,
+            "n_ms2_scans": int(c.ms2_scans.size),
+            "other_ms2_precursors_left_out": c.other_precursors,
             "peaks": entry["peaks"],
             "peak_ratios": c.peak_ratios(),
         }
         (run_dir / "result.json").write_text(json.dumps(record, indent=2))
 
         base = safe_name(c.name)
-        for name in (f"chromatogram_{base}.png", f"chromatogram_{base}.pdf"):
+        for name in (f"chromatogram_{base}.png", f"chromatogram_{base}.pdf",
+                     f"chromatogram_{base}_own_ladder.png",
+                     f"chromatogram_{base}_own_ladder.pdf"):
             src = out / "chromatograms" / name
             if src.exists():
                 shutil.copy2(src, run_dir / name)
@@ -799,13 +826,13 @@ def _publish_compound_results(self, out: Path, summary, job: Job):
             w = csv.writer(fh)
             w.writerow(["compound", "run", "standard", "transform_model", "peak_no",
                         "rt_standard_min", "rt_raw_min", "extrapolated", "index",
-                        "height", "area", "window_start_min", "window_end_min",
+                        "own_ladder_index", "height", "area", "window_start_min", "window_end_min",
                         "peak_by_hand", "window_by_hand"])
             for pk in entry["peaks"]:
                 w.writerow([c.name, c.run.source_name, self.standard["name"],
                             self.transform.model, pk["peak_no"],
                             pk["rt_standard"], pk["rt_raw"], pk["extrapolated"],
-                            pk["index"], f"{pk['height']:.1f}", f"{pk['area']:.1f}",
+                            pk["index"], pk.get("own_index"), f"{pk['height']:.1f}", f"{pk['area']:.1f}",
                             pk["rt_start"], pk["rt_end"],
                             pk["manual"], pk["window_manual"]])
         if str(run_dir) not in seen:
@@ -862,7 +889,8 @@ def _readme(summary):
         f"Calibration uses index 1-{summary['ladder']['limit']} "
         f"of {summary['ladder']['n_points']} found",
         "",
-        "chromatograms/  ladder and compound chromatograms (PNG + PDF)",
+        "chromatograms/  ladder and compound chromatograms (PNG + PDF); *_own_ladder is the",
+        "                compound on its own run time and own ladder, not normalized",
         "spectra/        MS1/MS2/MS3/MS4 figures, one per channel, summed over both peaks",
         "data/           every processed number as CSV (see below)",
         "results.json    the same content in one machine-readable file",
@@ -873,7 +901,7 @@ def _readme(summary):
         "ladder_chromatograms.csv    full extracted ion traces, one column per mass",
         "compound_index.csv          both peaks per compound, with index and area share",
         "compound_peak_ratios.csv    peak 1 vs peak 2: ratios, fractions, delta RT and index",
-        "chromatogram_*_ms2_tic.csv  full MS2 TIC trace, flagged by peak window",
+        "chromatogram_*_ms2_tic.csv  MS2 TIC of the nominal-mass precursor only, flagged by peak window",
         "chromatogram_*_ms1_xic.csv  MS1 trace at the nominal mass, same flagging",
         "spectra_summary.csv         one row per spectrum: base peak, totals, scan count",
         "peaklist_*.csv              m/z, intensity, relative intensity (% base peak)",

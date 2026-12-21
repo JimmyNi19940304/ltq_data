@@ -8,21 +8,50 @@ const state = {
 };
 
 /* ---------------------------------------------------------------- health */
-fetch("/api/health").then(r => r.json()).then(h => {
-  state.standard = h.standard;
+const savedWhen = (s) => String(s || "").replace("T", " ").slice(0, 16);
+
+/* Every standard in standard_ladder/ goes in the picker, newest first; the one
+   chosen is sent with the run as `standard_file`. */
+function fillStandardPicker(std) {
+  const list = (std && std.standards) || [];
+  const field = $("standard-pick-field"), pick = $("standard-pick");
+  field.classList.toggle("hidden", !list.length);
+  pick.innerHTML = list.map((s, i) =>
+    `<option value="${escapeHtml(s.file)}">${escapeHtml(s.name)} — saved ${escapeHtml(savedWhen(s.saved_at))}` +
+    `${s.n_usable !== s.n_peaks ? `, ${s.n_usable} of ${s.n_peaks} indexes` : `, ${s.n_peaks} indexes`}` +
+    `${i === 0 ? " (newest)" : ""}</option>`).join("");
+  if (std && std.file) pick.value = std.file;
+  $("standard-pick-note").textContent = list.length > 1
+    ? `${list.length} standards in the folder` : "";
+  pick.onchange = () => {
+    fetch("/api/standard?file=" + encodeURIComponent(pick.value))
+      .then(r => r.json()).then(showStandardStatus)
+      .catch(e => { $("standard-line").textContent = e.message; });
+  };
+}
+
+function showStandardStatus(std) {
+  state.standard = std;
   const card = $("standard-card"), line = $("standard-line");
-  if (h.standard && h.standard.available) {
+  card.classList.remove("present", "absent");
+  if (std && std.available) {
     card.classList.add("present");
-    const when = String(h.standard.saved_at || "").replace("T", " ").slice(0, 16);
-    line.innerHTML = `Compounds will be placed on <b>${escapeHtml(h.standard.name)}</b>'s
-      time axis (saved ${escapeHtml(when)}, ${h.standard.usable_indexes.length} usable indexes).`;
-    $("standard-path").textContent = h.standard.standard_file || "";
-    showStandard(h.standard);
+    line.innerHTML = `Compounds will be placed on <b>${escapeHtml(std.name)}</b>'s
+      time axis (saved ${escapeHtml(savedWhen(std.saved_at))}, ${std.usable_indexes.length} usable indexes).`;
+    $("standard-path").textContent = std.standard_file || "";
+    showStandard(std);
   } else {
     card.classList.add("absent");
-    line.textContent = (h.standard && h.standard.detail) ||
+    line.textContent = (std && std.detail) ||
       "No standard ladder saved. Times will be the instrument's own.";
+    $("standard-path").textContent = "";
+    $("standard-view").classList.add("hidden");
   }
+}
+
+fetch("/api/health").then(r => r.json()).then(h => {
+  fillStandardPicker(h.standard);
+  showStandardStatus(h.standard);
   const dot = $("parser-dot"), text = $("parser-text");
   if (h.parser.available) {
     dot.classList.add("ok");
@@ -55,15 +84,23 @@ function showStandard(std) {
     }
   }
   $("standard-chips").innerHTML = chips;
+  // another standard was picked: its chromatogram is drawn afresh
+  const figBox = $("standard-figure");
+  if (figBox.dataset.loaded !== std.file) {
+    delete figBox.dataset.loaded;
+    figBox.innerHTML = "";
+    figBox.classList.add("hidden");
+    $("standard-toggle").textContent = "Show chromatogram";
+  }
   $("standard-toggle").onclick = () => {
     const box = $("standard-figure");
     const opening = box.classList.contains("hidden");
     box.classList.toggle("hidden", !opening);
     $("standard-toggle").textContent = opening ? "Hide chromatogram" : "Show chromatogram";
     if (!opening || box.dataset.loaded) return;
-    box.dataset.loaded = "1";
+    box.dataset.loaded = std.file || "1";
     box.innerHTML = `<p class="note">Drawing the standard from its .raw file…</p>`;
-    fetch("/api/standard/figure?t=" + Date.now()).then(r => {
+    fetch("/api/standard/figure?file=" + encodeURIComponent(std.file || "") + "&t=" + Date.now()).then(r => {
       if (r.ok) return r.blob().then(b => {
         box.innerHTML = "";
         const img = document.createElement("img");
@@ -234,6 +271,7 @@ $("setup").onsubmit = (e) => {
   if (ladderFile) fd.append("ladder_file", ladderFile);
   fd.append("ladder_path", form.querySelector('input[name=ladder_path]').value);
   fd.append("ladder_masses", form.querySelector('input[name=ladder_masses]').value);
+  fd.append("standard_file", $("standard-pick").value || "");
   fd.append("compound_count", boxes.length);
   boxes.forEach((b, i) => {
     const file = b.querySelector('[data-role=file]').files[0];
@@ -619,8 +657,19 @@ function renderChromatograms(d) {
           + (p.manual || p.window_manual ? " ◆" : "")).join("   ·   ");
       }
       if (!c) { plate(box, fig, sub); continue; }
+      if (fig.variant === "own" && c.index_from === "standard") {
+        // the same run on its own time axis and own ladder, for debugging;
+        // it sits under the normalized figure and its editor
+        const own = c.peaks.map(p =>
+          `peak ${p.peak_no}: ${p.rt_raw.toFixed(2)} min = own-ladder index ` +
+          `${p.own_index === null || p.own_index === undefined ? "n/a" : p.own_index.toFixed(2)}`).join("   ·   ");
+        const holder = box.querySelector(`.ce-holder[data-compound="${fig.compound}"]`) || box;
+        plate(holder, fig, (own || "no peaks") + "   ·   not normalized to the standard");
+        continue;
+      }
       const holder = document.createElement("div");
       holder.className = "ce-holder";
+      holder.dataset.compound = fig.compound;
       box.appendChild(holder);
       plate(holder, fig, sub);
       const bar = document.createElement("div");

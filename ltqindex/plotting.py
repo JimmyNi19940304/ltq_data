@@ -153,19 +153,25 @@ def plot_ladder(ladder, run_name, path=None, formats=("png",)):
 PEAK_COLORS = {1: "#6A3D9A", 2: MARK}
 
 
-def _zoom_range(compound):
+def _zoom_range(compound, own=False):
     """The stretch of the axis around both peaks and their windows."""
-    spans = [compound.axis_peak(pk) for pk in compound.peaks]
+    spans = [compound.peak_on(pk, own) for pk in compound.peaks]
     lo = min(min(s) for s in spans)
     hi = max(max(s) for s in spans)
     pad = max((hi - lo) * 0.6, 0.4)
-    rt = compound.axis_rt
+    rt = compound.rt_on(own)
     return max(float(rt[0]), lo - pad), min(float(rt[-1]), hi + pad)
 
 
-def plot_compound(compound, path=None, formats=("png",)):
+def plot_compound(compound, path=None, formats=("png",), own_axis=False):
     """The whole MS2 chromatogram on top, and below it a close-up of the two
-    peaks with their spectrum windows, where a moved peak or window shows."""
+    peaks with their spectrum windows, where a moved peak or window shows.
+
+    With `own_axis` the run is drawn on its own retention times and indexed on
+    its own ladder, without normalizing to the standard: the figure to compare
+    against the normalized one when something looks off.
+    """
+    own = own_axis
     has_peaks = bool(compound.peaks)
     if has_peaks:
         fig, (ax, zx) = plt.subplots(2, 1, figsize=(11, 7.8),
@@ -173,24 +179,25 @@ def plot_compound(compound, path=None, formats=("png",)):
     else:
         fig, ax = plt.subplots(figsize=(11, 4.6))
         zx = None
-    rt, tic = compound.axis_rt, compound.tic
+    rt, tic = compound.rt_on(own), compound.tic
     top = float(tic.max()) or 1.0
     scale, unit = intensity_scale(top)
-    standard = compound.on_standard_axis
+    standard = compound.on_standard_axis and not own
     xlabel = (f"Retention time on the {compound.transform.standard_name} axis (min)"
-              if standard else "Retention time (min)")
+              if standard else f"Retention time in {compound.run.source_name}, not normalized (min)"
+              if own else "Retention time (min)")
 
     # ---------------------------------------------------------- whole run
     ax.fill_between(rt, tic / scale, color=COMPOUND, alpha=0.10, zorder=2)
     ax.plot(rt, tic / scale, lw=1.1, color=COMPOUND, zorder=3)
     for pk in compound.peaks:
-        apex, start, end = compound.axis_peak(pk)
+        apex, start, end = compound.peak_on(pk, own)
         c = PEAK_COLORS.get(pk.slot, MARK)
         ax.axvspan(start, end, color=c, alpha=0.25, zorder=1, lw=0)
         ax.plot([apex], [pk.height / scale], marker="D" if pk.manual else "v",
                 ms=4.5 if pk.manual else 4, color=c, zorder=4)
     if has_peaks:
-        a, b = _zoom_range(compound)
+        a, b = _zoom_range(compound, own)
         ax.axvspan(a, b, color=HAIRLINE, alpha=0.35, zorder=0, lw=0)
         ax.text((a + b) / 2, top / scale * 1.3, "close-up below", ha="center", va="top",
                 fontsize=7.5, color=MUTED)
@@ -203,10 +210,15 @@ def plot_compound(compound, path=None, formats=("png",)):
         subtitle += f"   |   nominal mass {compound.nominal_mass:g}"
     if standard:
         t = compound.transform
-        subtitle += (f"   |   {t.model} transform of {compound.run.source_name}'s ladder "
+        subtitle += (f"   |   {t.model} transform of {getattr(compound, 'ladder_name', '') or 'this run'}'s ladder "
                      f"onto {t.standard_name}, {len(t.indexes)} indexes")
         if any(getattr(p, "rt_extrapolated", False) for p in compound.peaks):
             subtitle += "   |   * outside the fitted range"
+    elif own:
+        subtitle += (f"   |   own time axis, index from {getattr(compound, 'ladder_name', '') or 'this run'}'s "
+                     "own ladder, not normalized")
+        if any(compound.own_index(p)[1] for p in compound.peaks):
+            subtitle += "   |   * extrapolated beyond the ladder"
     else:
         subtitle += "   |   index interpolated from the ladder"
         if any(p.index_extrapolated for p in compound.peaks):
@@ -220,22 +232,23 @@ def plot_compound(compound, path=None, formats=("png",)):
     ax.set_xlim(rt[0], rt[-1])
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    _header(ax, f"Chromatogram of {compound.name}", subtitle)
+    _header(ax, f"Chromatogram of {compound.name}" + (" (own ladder, not normalized)" if own else ""),
+            subtitle)
 
     # ----------------------------------------------------------- close-up
     if zx is not None:
-        a, b = _zoom_range(compound)
+        a, b = _zoom_range(compound, own)
         inside = (rt >= a) & (rt <= b)
         ztop = float(tic[inside].max()) if inside.any() else top
         zscale, zunit = intensity_scale(ztop)
         zx.fill_between(rt[inside], tic[inside] / zscale, color=COMPOUND, alpha=0.10, zorder=2)
         zx.plot(rt[inside], tic[inside] / zscale, lw=1.2, color=COMPOUND, zorder=3,
                 marker="o", ms=1.6)
-        apexes = [compound.axis_peak(pk)[0] for pk in compound.peaks]
+        apexes = [compound.peak_on(pk, own)[0] for pk in compound.peaks]
         # two tops close together: their labels lean apart instead of stacking
         close = len(apexes) == 2 and abs(apexes[1] - apexes[0]) < 0.18 * (b - a)
         for row, pk in enumerate(compound.peaks):
-            apex, start, end = compound.axis_peak(pk)
+            apex, start, end = compound.peak_on(pk, own)
             c = PEAK_COLORS.get(pk.slot, MARK)
             y = pk.height / zscale
             lean = (-1 if apex <= min(apexes) else 1) if close else 0
@@ -246,7 +259,7 @@ def plot_compound(compound, path=None, formats=("png",)):
                 zx.axvline(edge, color=c, lw=1, ls="-" if pk.window_manual else "--", zorder=1)
             zx.plot([apex], [y], marker="D" if pk.manual else "v", ms=6 if pk.manual else 5,
                     color=c, zorder=5)
-            zx.annotate(f"peak {pk.slot}\n" + compound.peak_label(pk),
+            zx.annotate(f"peak {pk.slot}\n" + compound.peak_label(pk, own),
                         xy=(apex, y), xytext=(14 * lean, 10), textcoords="offset points",
                         ha={-1: "right", 0: "center", 1: "left"}[lean], va="bottom",
                         fontsize=8.5, color=c, fontweight="600",
@@ -260,6 +273,8 @@ def plot_compound(compound, path=None, formats=("png",)):
         notes = [f"windows {compound.params.window_fwhm:g} x FWHM unless set by hand"]
         if standard and compound.index_scale:
             notes.append("index from the standard ladder")
+        elif own:
+            notes.append("index from this run's own ladder")
         if any(p.manual for p in compound.peaks):
             notes.append("◆ peak placed by hand")
         if any(p.window_manual for p in compound.peaks):
