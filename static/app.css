@@ -98,7 +98,7 @@ a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
   margin-bottom:10px;background:#fff}
 .compound-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:9px}
 .compound-head b{font-size:12px;color:var(--muted);font-weight:500}
-.compound .pair{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}
+.compound .pair{display:grid;grid-template-columns:1fr 1fr 1fr;gap:0 12px}
 .remove{border:none;background:none;color:var(--mark);cursor:pointer;
   font-family:inherit;font-size:12px;padding:0}
 

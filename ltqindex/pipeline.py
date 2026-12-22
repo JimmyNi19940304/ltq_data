@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .analysis import Compound, Params, analyse_ladder, DEFAULT_LADDER_MASSES
+from .analysis import Compound, Params, analyse_ladder, interp_index, DEFAULT_LADDER_MASSES
 from .calibration import calibrate
 from .compoundedit import load_overrides as load_compound_edits, parse_edits, store_edits
 from .ladderedit import (ladder_entry, load_overrides, parse_picks, parse_rt_max,
@@ -388,13 +388,15 @@ class Session:
             try:
                 compound = Compound(run, spec["name"], spec["nominal_mass"], self.params,
                                     self.ladder, manual=edits.get("peaks"),
-                                    windows=edits.get("windows"))
+                                    windows=edits.get("windows"),
+                                    monoisotopic_mass=spec.get("monoisotopic_mass"))
             except ValueError:
                 if not edits:
                     raise
                 # saved windows that no longer hold their peak are let go
                 compound = Compound(run, spec["name"], spec["nominal_mass"], self.params,
-                                    self.ladder, manual=edits.get("peaks"))
+                                    self.ladder, manual=edits.get("peaks"),
+                                    monoisotopic_mass=spec.get("monoisotopic_mass"))
             compound.file = spec.get("file") or ""
             compound.ladder_name = self.ladder_name
             compound.set_transform(self.transform,
@@ -529,6 +531,7 @@ class Session:
                     "name": c.name,
                     "run": c.run.source_name,
                     "nominal_mass": c.nominal_mass,
+                    "monoisotopic_mass": c.monoisotopic_mass,
                     "ms2_precursor": c.precursor_mz,
                     "activation": c.activation,
                     "ms_levels": c.run.available_levels,
@@ -655,7 +658,7 @@ class Session:
                 with open(out / "data" / f"chromatogram_{base}_ms1_xic.csv", "w", newline="") as fh:
                     w = csv.writer(fh)
                     label = "rt_standard_min" if c.on_standard_axis else "rt_min"
-                    w.writerow([label, f"xic_{c.nominal_mass:g}", "in_peak_window"])
+                    w.writerow([label, f"xic_{c.monoisotopic_mass:g}", "in_peak_window"])
                     for rt, y in zip(*xic):
                         shown = float(c.transform(rt)) if c.on_standard_axis else rt
                         w.writerow([f"{shown:.5f}", f"{y:.1f}", c.window_of(rt)])
@@ -682,7 +685,7 @@ class Session:
             on_std = any(c.on_standard_axis for c in self.compounds)
             rt_col = "rt_standard_min" if on_std else "rt_min"
             w.writerow(["compound", "run", "standard", "transform_model",
-                        "nominal_mass", "ms2_precursor", "peak_no",
+                        "nominal_mass", "monoisotopic_mass", "ms2_precursor", "peak_no",
                         rt_col, "extrapolated", "index", "index_from",
                         "height", "area", "window_start_min", "window_end_min",
                         "fwhm_min", "peak_by_hand", "window_by_hand",
@@ -700,7 +703,7 @@ class Session:
                             else pk.index_extrapolated)
                     w.writerow([
                         c.name, c.run.source_name, std, model,
-                        c.nominal_mass, c.precursor_mz, n,
+                        c.nominal_mass, c.monoisotopic_mass, c.precursor_mz, n,
                         round(shown, 4), flag, fmt_number(pk.index, 4),
                         "standard" if c.index_scale and c.on_standard_axis else "ladder",
                         f"{pk.height:.1f}", f"{pk.area:.1f}",
@@ -735,6 +738,11 @@ class Session:
                     **self.transform.to_dict(),
                 }, indent=2)
             )
+
+        # Origin worksheets: LC_ (normalized chromatogram) and MS2_ (spectrum)
+        std_name = self.standard["name"] if self.transform else None
+        for c in self.compounds:
+            write_origin_files(c, out / "origin", std_name)
 
         (out / "README.txt").write_text(_readme(summary))
         self._publish_compound_results(out, summary, job)
@@ -802,6 +810,7 @@ def _publish_compound_results(self, out: Path, summary, job: Job):
             "transform": self.transform.to_dict(),
             "params": self.params.to_dict(),
             "nominal_mass": c.nominal_mass,
+            "monoisotopic_mass": c.monoisotopic_mass,
             "ms2_precursor": c.precursor_mz,
             "n_ms2_scans": int(c.ms2_scans.size),
             "other_ms2_precursors_left_out": c.other_precursors,
@@ -820,6 +829,10 @@ def _publish_compound_results(self, out: Path, summary, job: Job):
         for src in sorted((out / "data").glob(f"chromatogram_{base}_*.csv")):
             shutil.copy2(src, run_dir / src.name)
         for src in sorted((out / "data").glob(f"peaklist_{base}_*.csv")):
+            shutil.copy2(src, run_dir / src.name)
+        obase = origin_base(c, self.standard["name"])
+        for src in sorted((out / "origin").glob(f"LC_{obase}.txt")) + sorted(
+                (out / "origin").glob(f"MS2_{obase}*.txt")):
             shutil.copy2(src, run_dir / src.name)
 
         with open(run_dir / "peaks.csv", "w", newline="") as fh:
@@ -850,6 +863,73 @@ def _source_for(self, compound):
 
 def fmt_number(value, places=6):
     return "" if value is None else round(float(value), places)
+
+
+# ------------------------------------------------------------ Origin files
+def origin_base(compound, standard_name):
+    """'<nominal>_<compound>_<standard>', the shared part of the LC and MS2
+    file names: e.g. LC_1013_Glc4_20260312_Ladder1."""
+    nominal = (f"{compound.nominal_mass:g}" if compound.nominal_mass is not None
+               else "nominal")
+    return "_".join(safe_name(p) for p in (nominal, compound.name,
+                                             standard_name or "no_standard"))
+
+
+def _write_origin(path: Path, long_names, units, comments, columns):
+    """Tab-separated text Origin imports as a worksheet: the first three lines
+    are its Long Name, Units and Comments header rows, then the data."""
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        for row in (long_names, units, comments):
+            fh.write("\t".join(str(v).replace("\t", " ") for v in row) + "\n")
+        for values in zip(*columns):
+            fh.write("\t".join("" if v is None else f"{v:.6g}" for v in values) + "\n")
+
+
+def write_origin_files(compound, folder: Path, standard_name):
+    """LC_<base>.txt, the normalized MS2 chromatogram, and MS2_<base>.txt, the
+    MS2 spectrum summed over both chromatogram peaks. Returns the paths."""
+    folder.mkdir(parents=True, exist_ok=True)
+    base = origin_base(compound, standard_name)
+    c = compound
+    written = []
+
+    # LC: standard-axis time, standard-ladder index, MS2 TIC
+    rt = c.rt_on(own=False)
+    on_std = c.on_standard_axis
+    if c.index_scale:
+        rts, idx = c.index_scale
+        index = [interp_index(rts, idx, float(t))[0] for t in rt]
+    else:
+        index = [c.ladder.to_index(float(t))[0] for t in c.rt]
+    axis = f"on {standard_name} axis" if on_std else "instrument time, no standard"
+    note = (f"{c.name}, MS2 of m/z {c.monoisotopic_mass:g}"
+            f" +/-{c.params.precursor_tolerance:g}, {c.run.source_name}")
+    lc = folder / f"LC_{base}.txt"
+    _write_origin(lc,
+                  ["Retention time", "Index", "MS2 TIC"],
+                  ["min", "", "counts"],
+                  [axis, "from the standard ladder" if c.index_scale else "from the run's ladder",
+                   note],
+                  [[float(t) for t in rt], index, [float(v) for v in c.tic]])
+    written.append(lc)
+
+    # MS2: the spectrum of both chromatogram peaks summed
+    ms2 = [s for s in c.spectra() if s["level"] == 2]
+    for k, spec in enumerate(ms2):
+        mz, inten = spec["mz"], spec["intensity"]
+        top = float(inten.max()) if inten.size else 0.0
+        rel = [100.0 * float(v) / top if top else 0.0 for v in inten]
+        ranges = " + ".join(f"{a:.2f}-{b:.2f}" for a, b in spec["windows"])
+        suffix = "" if len(ms2) == 1 else f"_{k + 1}"
+        path = folder / f"MS2_{base}{suffix}.txt"
+        _write_origin(path,
+                      ["m/z", "Intensity", "Relative intensity"],
+                      ["", "counts", "%"],
+                      [spec["chain"] or "MS2", f"both peaks summed, {ranges} min run time",
+                       f"{c.name}, {spec['n_scans']} scans"],
+                      [[float(v) for v in mz], [float(v) for v in inten], rel])
+        written.append(path)
+    return written
 
 
 def write_peaklist(out: Path, name: str, spec):
@@ -893,6 +973,10 @@ def _readme(summary):
         "                compound on its own run time and own ladder, not normalized",
         "spectra/        MS1/MS2/MS3/MS4 figures, one per channel, summed over both peaks",
         "data/           every processed number as CSV (see below)",
+        "origin/         LC_<nominal>_<compound>_<standard>.txt: normalized MS2 chromatogram;",
+        "                MS2_<nominal>_<compound>_<standard>.txt: MS2 spectrum, both peaks",
+        "                summed. Tab-separated; lines 1-3 are Origin's Long Name, Units",
+        "                and Comments rows.",
         "results.json    the same content in one machine-readable file",
         "",
         "data/ contents",
@@ -901,8 +985,8 @@ def _readme(summary):
         "ladder_chromatograms.csv    full extracted ion traces, one column per mass",
         "compound_index.csv          both peaks per compound, with index and area share",
         "compound_peak_ratios.csv    peak 1 vs peak 2: ratios, fractions, delta RT and index",
-        "chromatogram_*_ms2_tic.csv  MS2 TIC of the nominal-mass precursor only, flagged by peak window",
-        "chromatogram_*_ms1_xic.csv  MS1 trace at the nominal mass, same flagging",
+        "chromatogram_*_ms2_tic.csv  MS2 TIC of the monoisotopic-mass precursor only, flagged by peak window",
+        "chromatogram_*_ms1_xic.csv  MS1 trace at the monoisotopic mass, same flagging",
         "spectra_summary.csv         one row per spectrum: base peak, totals, scan count",
         "peaklist_*.csv              m/z, intensity, relative intensity (% base peak)",
         "",

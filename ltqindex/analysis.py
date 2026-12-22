@@ -23,8 +23,8 @@ class Params:
     min_separation: int = 3         # minimum scans between two peaks
     window_rel_height: float = 0.9  # ladder peak edges: 0.9 = almost the whole peak
     window_fwhm: float = 2.0        # compound spectrum window, in FWHMs centred on the top
-    precursor_tolerance: float = 1.0  # MS2/MSn scans count for a compound when their
-                                      # first precursor is this close to its nominal mass
+    precursor_tolerance: float = 0.5  # MS2/MSn scans count for a compound when their
+                                      # first precursor is this close to its monoisotopic mass
     spectrum_mz_tolerance: float = 0.3   # merge peaks this close when averaging scans
     spectrum_label_count: int = 12
     spectrum_label_min_rel: float = 0.02
@@ -487,37 +487,42 @@ class Compound:
     """
 
     def __init__(self, run: Run, name, nominal_mass, params: Params, ladder: Ladder,
-                 manual=None, windows=None):
+                 manual=None, windows=None, monoisotopic_mass=None):
         self.run = run
         self.name = name
+        # the monoisotopic mass selects the scans; the nominal mass only names
+        # the saved files. Without a monoisotopic mass the nominal one is used.
         self.nominal_mass = nominal_mass
+        self.monoisotopic_mass = (monoisotopic_mass if monoisotopic_mass is not None
+                                  else nominal_mass)
         self.params = params
+        target = self.monoisotopic_mass
 
         ms2 = run.level(2)
         if not len(ms2):
             raise ValueError(
                 f"{run.source_name} contains no MS2 scans, so no MS2 chromatogram can be built."
             )
-        if nominal_mass is None:
-            raise ValueError(f"Enter the nominal mass for {name}.")
+        if target is None:
+            raise ValueError(f"Enter the monoisotopic mass for {name}.")
         # A run interleaves MS2 scans of several precursors. Only those of this
-        # compound's nominal mass make its chromatogram; summing every MS2 scan
-        # would add the other precursors' ion current to it.
+        # compound's monoisotopic mass make its chromatogram; summing every MS2
+        # scan would add the other precursors' ion current to it.
         precursors = ms2_precursors(ms2)
-        match = np.abs(precursors - float(nominal_mass)) <= params.precursor_tolerance
+        match = np.abs(precursors - float(target)) <= params.precursor_tolerance
         others = sorted({round(float(p), 1) for p in precursors[~match]
                          if np.isfinite(p)})
         if not match.any():
             raise ValueError(
-                f"{run.source_name} has no MS2 scans of precursor m/z {nominal_mass:g} "
-                f"(within {params.precursor_tolerance:g}). Its MS2 precursors are "
+                f"{run.source_name} has no MS2 scans of precursor m/z {target:g} "
+                f"(within \u00b1{params.precursor_tolerance:g}). Its MS2 precursors are "
                 + (", ".join(f"{p:g}" for p in others) or "not recorded")
-                + ". Check the nominal mass.")
+                + f". Check the monoisotopic mass of {name}.")
         n = ms2.scans_until(params.rt_max)
         scans = np.flatnonzero(match[:n])
         if scans.size < 3:
             raise ValueError(
-                f"{run.source_name} has {scans.size} MS2 scan(s) of m/z {nominal_mass:g} at "
+                f"{run.source_name} has {scans.size} MS2 scan(s) of m/z {target:g} at "
                 f"or before {params.rt_max:g} min. Raise the retention-time limit."
             )
         self.ms2_scans = scans            # which MS2 scans of the run are this compound's
@@ -750,12 +755,12 @@ class Compound:
         return f"index {pk.index:.2f}" + ("*" if pk.index_extrapolated else "")
 
     def ms1_xic(self):
-        """MS1 trace at the nominal mass, so the precursor can be checked later."""
+        """MS1 trace at the monoisotopic mass, so the precursor can be checked later."""
         ms1 = self.run.level(1)
-        if not len(ms1) or not self.nominal_mass:
+        if not len(ms1) or not self.monoisotopic_mass:
             return None
         n = ms1.scans_until(self.params.rt_max)
-        return ms1.rt[:n], ms1.xic(float(self.nominal_mass), self.params.mz_tolerance)[:n]
+        return ms1.rt[:n], ms1.xic(float(self.monoisotopic_mass), self.params.mz_tolerance)[:n]
 
     def window_of(self, rt):
         """Which chromatogram peak window a retention time falls in, 0 if none."""
@@ -773,7 +778,7 @@ class Compound:
             for key, scan_idx in lv.channels().items():
                 if level > 1:
                     chain = parse_filter(key)
-                    if not chain or abs(chain[0][0] - float(self.nominal_mass)) > tol:
+                    if not chain or abs(chain[0][0] - float(self.monoisotopic_mass)) > tol:
                         continue
                 yield level, lv, key, scan_idx
 

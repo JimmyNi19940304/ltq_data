@@ -206,6 +206,8 @@ def plot_compound(compound, path=None, formats=("png",), own_axis=False):
     subtitle = f"MS2 of precursor m/z {precursor}"
     if compound.activation:
         subtitle += f" ({compound.activation})"
+    if compound.monoisotopic_mass:
+        subtitle += f"   |   monoisotopic mass {compound.monoisotopic_mass:g} \u00b1{compound.params.precursor_tolerance:g}"
     if compound.nominal_mass:
         subtitle += f"   |   nominal mass {compound.nominal_mass:g}"
     if standard:
@@ -335,7 +337,10 @@ def plot_spectrum(spec, params: Params, path=None, formats=("png",)):
 
     ax.set_xlabel("m/z")
     ax.set_ylabel("Summed intensity" + unit)
-    ax.set_ylim(0, top / scale * 1.5)
+    # start 2% below zero, so the smallest peaks stand clear of the axis line
+    # instead of being drawn on top of it
+    ax.set_ylim(-0.02 * top / scale, top / scale * 1.5)
+    ax.axhline(0, lw=0.6, color=HAIRLINE, zorder=1)
     _header(
         ax,
         f"MS{level} of {spec['compound']}",

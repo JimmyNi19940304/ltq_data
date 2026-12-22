@@ -217,18 +217,26 @@ def create_session():
         if path is None:
             return jsonify({"error": f"Compound {i + 1} has no .raw file."}), 400
         name = (request.form.get(f"compound_name_{i}", "") or path.stem).strip()
-        raw_mass = request.form.get(f"compound_mass_{i}", "").strip()
-        try:
-            nominal = float(raw_mass) if raw_mass else None
-        except ValueError:
-            return jsonify({"error": f"Nominal mass for {name} is not a number."}), 400
+        masses_in = {}
+        for key, label in (("mass", "Nominal mass"), ("mono", "Monoisotopic mass")):
+            raw = request.form.get(f"compound_{key}_{i}", "").strip()
+            try:
+                masses_in[key] = float(raw) if raw else None
+            except ValueError:
+                return jsonify({"error": f"{label} for {name} is not a number."}), 400
+        nominal, mono = masses_in["mass"], masses_in["mono"]
+        if mono is None:
+            return jsonify({"error": f"Enter the monoisotopic mass for {name}; it picks "
+                            "the MS2 scans of this compound."}), 400
         if nominal is None:
-            return jsonify({"error": f"Enter the nominal mass for {name}."}), 400
+            return jsonify({"error": f"Enter the nominal mass for {name}; it names the "
+                            "saved files."}), 400
         upload = request.files.get(f"compound_file_{i}")
         # the file's own name keys its hand-placed peaks and windows
         file_name = (upload.filename if upload is not None and upload.filename
                      else Path(request.form.get(f"compound_path_{i}", "").strip()).name)
         session.compound_specs.append({"path": path, "name": name, "nominal_mass": nominal,
+                                       "monoisotopic_mass": mono,
                                        "file": file_name})
 
     names = [c["name"] for c in session.compound_specs]
@@ -416,7 +424,7 @@ def confirm(sid):
                 "Check every ladder mass shows two peaks and that index 1-N increases from left to right.",
                 "Widen or narrow the m/z tolerance if a trace looks noisy or empty.",
                 "Raise the minimum peak height to skip shoulders, or lower it if a real peak was missed.",
-                "Check each compound's nominal mass against the MS2 precursor reported in the file.",
+                "Check each compound's monoisotopic mass against the MS2 precursor reported in the file.",
                 "Use Edit peaks and windows on a chromatogram to move a peak or resize its shaded window.",
             ],
         })

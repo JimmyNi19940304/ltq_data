@@ -228,8 +228,12 @@ function addCompound() {
     <div class="pair">
       <label class="field"><span>Name</span>
         <input type="text" data-role="name" placeholder="6E1"></label>
+      <label class="field"><span>Monoisotopic mass</span>
+        <input type="number" step="any" class="mono" data-role="mono" placeholder="1419.5"
+          title="Picks this compound's MS2 scans: precursor within ±0.5 of this m/z"></label>
       <label class="field"><span>Nominal mass</span>
-        <input type="number" step="1" class="mono" data-role="mass" placeholder="1419"></label>
+        <input type="number" step="1" class="mono" data-role="mass" placeholder="1419"
+          title="Only used to name the saved files"></label>
     </div>
     <label class="field"><span>.raw file</span>
       <input type="file" data-role="file" accept=".raw"></label>
@@ -279,6 +283,7 @@ $("setup").onsubmit = (e) => {
     fd.append(`compound_path_${i}`, b.querySelector('[data-role=path]').value);
     fd.append(`compound_name_${i}`, b.querySelector('[data-role=name]').value);
     fd.append(`compound_mass_${i}`, b.querySelector('[data-role=mass]').value);
+    fd.append(`compound_mono_${i}`, b.querySelector('[data-role=mono]').value);
   });
   for (const el of form.querySelectorAll(".settings input")) fd.append(el.name, el.value);
 
@@ -784,13 +789,13 @@ function buildTables(summary) {
   const onStd = summary.axis === "standard";
   const rtHead = onStd ? `RT on ${escapeHtml(summary.standard.name)} (min)` : "RT (min)";
   html += `<div class="table-wrap"><table><caption>Compound peaks</caption>
-    <thead><tr><th>Compound</th><th>Nominal mass</th><th>MS2 precursor</th><th>Peak</th>
+    <thead><tr><th>Compound</th><th>Monoisotopic mass</th><th>Nominal mass</th><th>MS2 precursor</th><th>Peak</th>
     <th>${rtHead}</th><th>Index</th>
     <th>Window (min)</th><th>MS levels</th></tr></thead><tbody>`;
   for (const c of summary.compounds) {
     for (const p of c.peaks) {
       html += `<tr class="${p.extrapolated ? "flag" : ""}">
-        <td>${escapeHtml(c.name)}</td><td>${c.nominal_mass ?? ""}</td><td>${c.ms2_precursor ?? ""}</td>
+        <td>${escapeHtml(c.name)}</td><td>${c.monoisotopic_mass ?? ""}</td><td>${c.nominal_mass ?? ""}</td><td>${c.ms2_precursor ?? ""}</td>
         <td>${p.peak_no}</td><td>${p.rt.toFixed(2)}${p.extrapolated ? " *" : ""}</td>
         <td>${p.index === null ? "n/a" : p.index.toFixed(2)}${p.manual ? " ◆" : ""}</td>
         <td>${p.rt_start.toFixed(2)}–${p.rt_end.toFixed(2)}${p.window_manual ? " ◆" : ""}</td>
@@ -807,7 +812,7 @@ $("say-no").onclick = () => {
     "Check every ladder mass shows two peaks and that the index increases left to right.",
     "Adjust the m/z tolerance if a ladder trace looks noisy or empty.",
     "Raise the minimum peak height to skip shoulders, or lower it if a real peak was missed.",
-    "Check each compound's nominal mass against the MS2 precursor found in the file.",
+    "Check each compound's monoisotopic mass against the MS2 precursor found in the file.",
     "Use Edit peaks and windows on a chromatogram to move a peak or resize its shaded window.",
   ]);
   goStep(1);
